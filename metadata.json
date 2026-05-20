@@ -1,0 +1,6 @@
+{
+  "name": "MCHJ Baza",
+  "description": "MCHJ korxonalari haqida ma'lumotlar ombori, INN parallel qidiruv tizimi va Excel eksport moduli.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

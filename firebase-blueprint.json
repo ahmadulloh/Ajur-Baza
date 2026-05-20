@@ -1,0 +1,50 @@
+{
+  "entities": {
+    "Company": {
+      "title": "Company",
+      "description": "Firma va uning asosiy ma'lumotlari shakli (MCHJ)",
+      "type": "object",
+      "properties": {
+        "number": {
+          "type": "integer",
+          "description": "Tartib raqami"
+        },
+        "company": {
+          "type": "string",
+          "description": "MCHJ nomi"
+        },
+        "inn": {
+          "type": "string",
+          "description": "INN soliq raqami (9 xonali son)"
+        },
+        "directorPhone": {
+          "type": "string",
+          "description": "Rahbarning telefon raqami"
+        },
+        "accountantPhone": {
+          "type": "string",
+          "description": "Buxgalterning telefon raqami"
+        },
+        "telegram": {
+          "type": "string",
+          "description": "Telegram user"
+        },
+        "address": {
+          "type": "string",
+          "description": "Manzil ma'lumotlari"
+        },
+        "note": {
+          "type": "string",
+          "description": "Qo'shimcha izoh"
+        }
+      },
+      "required": ["number", "company", "inn"]
+    }
+  },
+  "firestore": {
+    "/companies/{companyId}": {
+      "schema": "Company",
+      "description": "Kompaniyalar ro'yxati saqlanadigan kolleksiya"
+    }
+  }
+}
