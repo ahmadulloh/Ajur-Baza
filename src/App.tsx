@@ -13,7 +13,12 @@ import {
   doc, 
   serverTimestamp 
 } from "firebase/firestore";
-import { db, handleFirestoreError, OperationType } from "./firebase";
+import { 
+  signInWithCustomToken, 
+  signInAnonymously, 
+  signOut 
+} from "firebase/auth";
+import { db, auth, handleFirestoreError, OperationType } from "./firebase";
 import { Company, ToastState } from "./types";
 import { motion, AnimatePresence } from "motion/react";
 import * as XLSX from "xlsx";
@@ -88,12 +93,34 @@ export default function App() {
   // 1. Initial login check and firestore load
   useEffect(() => {
     const savedLogin = localStorage.getItem("isLogin");
-    if (savedLogin === "true") {
-      setIsLoggedIn(true);
-      loadCompanies();
-    } else {
-      setPageLoading(false);
-    }
+
+    // Listen to Firebase auth state changes to auto-restore active sessions
+    const unsubscribe = auth.onAuthStateChanged(async (firebaseUser) => {
+      if (firebaseUser) {
+        setIsLoggedIn(true);
+        localStorage.setItem("isLogin", "true");
+        await loadCompanies();
+        setPageLoading(false);
+      } else {
+        if (savedLogin === "true") {
+          setIsLoggedIn(true);
+          // Try anonymous auth as fallback, but do not block page loading or crash if it's not enabled
+          try {
+            await signInAnonymously(auth);
+          } catch (anonErr: any) {
+            console.warn("Firebase anonymous auth fallback skipped on page load:", anonErr.message || anonErr);
+          }
+          await loadCompanies();
+          setPageLoading(false);
+        } else {
+          setIsLoggedIn(false);
+          setPageLoading(false);
+          setDbLoading(false);
+        }
+      }
+    });
+
+    return () => unsubscribe();
   }, []);
 
   // Show customized Toast messages
@@ -147,6 +174,15 @@ export default function App() {
   // Load companies list from Firestore
   const loadCompanies = async () => {
     setDbLoading(true);
+    if (!auth.currentUser) {
+      try {
+        await signInAnonymously(auth);
+      } catch (authErr: any) {
+        console.warn("Firebase anonymous auth fallback skipped during load:", authErr.message || authErr);
+        // Do not crash or block here; let the actual firestore request run so it can fail with detailed permission logs if blocked.
+      }
+    }
+
     try {
       const snap = await getDocs(collection(db, "companies"));
       const list: Company[] = [];
@@ -181,14 +217,53 @@ export default function App() {
   };
 
   // Login handler
-  const handleLogin = (e: React.FormEvent) => {
+  const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
     if (loginUser.trim() === ADMIN_USERNAME && loginPass === ADMIN_PASSWORD) {
-      localStorage.setItem("isLogin", "true");
-      setIsLoggedIn(true);
-      setLoginError("");
-      loadCompanies();
-      showToast("Tizimga muvaffaqiyatli kirildi", "success");
+      setDbLoading(true);
+      try {
+        let token: string | null = null;
+        try {
+          const res = await fetch("/api/auth/token", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ username: loginUser.trim(), password: loginPass })
+          });
+          if (res.ok) {
+            const data = await res.json();
+            token = data.token;
+          }
+        } catch (fetchErr) {
+          console.warn("Custom token API not available, using fallback:", fetchErr);
+        }
+
+        if (token) {
+          await signInWithCustomToken(auth, token);
+        } else {
+          try {
+            await signInAnonymously(auth);
+          } catch (authErr: any) {
+            console.warn("Anonymous auth failed at login:", authErr);
+            if (authErr && (authErr.code === "auth/configuration-not-found" || String(authErr.message).includes("configuration-not-found"))) {
+              showToast("Eslatma: Firebase Console'da 'Anonymous' kirish yoqilmagan. Ma'lumot ko'rinmasligi mumkin.", "warning");
+            } else {
+              showToast(`Firebase Auth kirish xatoligi: ${authErr.message || authErr}`, "warning");
+            }
+          }
+        }
+
+        localStorage.setItem("isLogin", "true");
+        setIsLoggedIn(true);
+        setLoginError("");
+        await loadCompanies();
+        showToast("Tizimga muvaffaqiyatli kirildi", "success");
+      } catch (authErr: any) {
+        console.error("Auth helper error:", authErr);
+        setLoginError("Kirishda xatolik yuz berdi.");
+        showToast("Kirishda xatolik yuz berdi", "error");
+      } finally {
+        setDbLoading(false);
+      }
     } else {
       setLoginError("Login yoki parol noto'g'ri!");
       showToast("Login yoki parol noto'g'ri!", "error");
@@ -196,7 +271,12 @@ export default function App() {
   };
 
   // Logout handler
-  const handleLogout = () => {
+  const handleLogout = async () => {
+    try {
+      await signOut(auth);
+    } catch (err) {
+      console.error("Sign out error:", err);
+    }
     localStorage.removeItem("isLogin");
     setIsLoggedIn(false);
     // Clear login fields
@@ -442,6 +522,14 @@ export default function App() {
   const saveCompanyData = async (e: React.FormEvent) => {
     e.preventDefault();
 
+    if (!auth.currentUser) {
+      try {
+        await signInAnonymously(auth);
+      } catch (authErr: any) {
+        console.warn("Firebase auth check skipped or failed on save: ", authErr.message || authErr);
+      }
+    }
+
     if (!formInn || formInn.length !== 9) {
       showToast("INN noto'g'ri kiritilgan! U 9 ta raqamdan iborat bo'lishi shart.", "error");
       return;
@@ -544,6 +632,14 @@ export default function App() {
     
     const confirmDelete = window.confirm(`"${item.company}" bazadan butunlay o'chirilsinmi?`);
     if (!confirmDelete) return;
+
+    if (!auth.currentUser) {
+      try {
+        await signInAnonymously(auth);
+      } catch (authErr: any) {
+        console.warn("Firebase auth check skipped or failed on delete: ", authErr.message || authErr);
+      }
+    }
 
     setDbLoading(true);
     try {
