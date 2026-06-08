@@ -1,14 +1,14 @@
 rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
-    // Open write and read for debugging since local admin panel handles auth logic
-    match /companies/{companyId} {
-      allow read, write: if true;
-    }
-    
     // Default catch-all
     match /{document=**} {
       allow read, write: if false;
+    }
+
+    // Secure companies collection - restrict access only to authenticated users
+    match /companies/{companyId} {
+      allow read, write: if request.auth != null;
     }
   }
 }
