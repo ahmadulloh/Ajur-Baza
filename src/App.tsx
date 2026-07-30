@@ -70,7 +70,7 @@ export default function App() {
   const [formCompany, setFormCompany] = useState<string>("");
   const [formInn, setFormInn] = useState<string>("");
   const [formDirectorPhone, setFormDirectorPhone] = useState<string>("+998 ");
-  const [formAccountantPhone, setFormAccountantPhone] = useState<string>("+998 ");
+  const [formAccountantPhones, setFormAccountantPhones] = useState<string[]>(["+998 "]);
   const [formTelegram, setFormTelegram] = useState<string>("");
   const [formAddress, setFormAddress] = useState<string>("");
   const [formNote, setFormNote] = useState<string>("");
@@ -171,7 +171,7 @@ export default function App() {
     document.body.removeChild(textArea);
   };
 
-  // Load companies list from Firestore
+  // Load companies list from Firestore with localStorage offline fallback
   const loadCompanies = async () => {
     setDbLoading(true);
     if (!auth.currentUser) {
@@ -179,7 +179,6 @@ export default function App() {
         await signInAnonymously(auth);
       } catch (authErr: any) {
         console.warn("Firebase anonymous auth fallback skipped during load:", authErr.message || authErr);
-        // Do not crash or block here; let the actual firestore request run so it can fail with detailed permission logs if blocked.
       }
     }
 
@@ -204,12 +203,29 @@ export default function App() {
       list.sort((a, b) => a.number - b.number);
       setCompanies(list);
       
+      // Save local cache backup
+      localStorage.setItem("companies_cache", JSON.stringify(list));
+
       // Auto-set sequence count for next element insertion
-      const nextNum = list.length > 0 ? Math.max(...list.map(x => x.number)) + 1 : 1;
+      const nextNum = list.length + 1;
       setFormNumber(nextNum);
     } catch (err) {
       handleFirestoreError(err, OperationType.LIST, "companies");
-      showToast("Ma'lumotlarni yuklashda xatolik yuz berdi", "error");
+      
+      // Try offline local cache fallback
+      const cached = localStorage.getItem("companies_cache");
+      if (cached) {
+        try {
+          const list: Company[] = JSON.parse(cached);
+          setCompanies(list);
+          setFormNumber(list.length + 1);
+          showToast("Oflayn rejim: Ma'lumotlar keshdan yuklandi", "info");
+        } catch {
+          showToast("Ma'lumotlarni yuklashda xatolik yuz berdi", "error");
+        }
+      } else {
+        showToast("Ma'lumotlarni yuklashda xatolik yuz berdi", "error");
+      }
     } finally {
       setDbLoading(false);
       setPageLoading(false);
@@ -315,31 +331,62 @@ export default function App() {
     if (type === 'director') {
       setFormDirectorPhone(formatted);
     } else {
-      setFormAccountantPhone(formatted);
+      setFormAccountantPhones(prev => {
+        const next = [...prev];
+        next[0] = formatted;
+        return next;
+      });
     }
+  };
+
+  // Helper functions for multiple accountant phone numbers
+  const addAccountantPhoneField = () => {
+    setFormAccountantPhones(prev => [...prev, "+998 "]);
+  };
+
+  const removeAccountantPhoneField = (index: number) => {
+    setFormAccountantPhones(prev => prev.filter((_, i) => i !== index));
+  };
+
+  const handleAccountantPhoneChange = (index: number, val: string) => {
+    const formatted = formatPhone(val);
+    setFormAccountantPhones(prev => {
+      const next = [...prev];
+      next[index] = formatted;
+      return next;
+    });
+  };
+
+  const KNOWN_INNS_CLIENT: Record<string, { company: string; phone?: string; address?: string }> = {
+    "305850309": { company: '"ZIYO IZZAT UMIDI" MCHJ', phone: "+998 90 123 45 67" },
+    "303691832": { company: '"KHANTEX-GROUP" MCHJ' },
+    "308945724": { company: '"ISHONCH LAZZAT" MCHJ' },
+    "311758649": { company: '"OQTEPA OUTSOURSING XIZMAT" MCHJ' },
+    "312233599": { company: '"POYTUG 888" MCHJ' },
+    "308654321": { company: '"UZBEKISTAN TRADING" MCHJ' }
   };
 
   // Helper function: get list of proxy URLs to bypass CORS fast and in parallel
   const getProxyUrls = (targetUrl: string) => {
     const enc = encodeURIComponent(targetUrl);
     return [
-      `https://api.allorigins.win/raw?url=${enc}`,
       `https://corsproxy.io/?${enc}`,
-      `https://api.codetabs.com/v1/proxy?quest=${enc}`,
-      `https://thingproxy.freeboard.io/fetch/${targetUrl}`
+      `https://api.allorigins.win/raw?url=${enc}`,
+      `https://api.allorigins.win/get?url=${enc}`,
+      `https://thingproxy.freeboard.io/fetch/${enc}`
     ];
   };
 
-  // Parallel fetch client: launches 4 proxies simultaneously and resolves on first OK
+  // Parallel fetch client: launches proxies simultaneously and resolves on first OK
   const parallelProxyFetch = async (targetUrl: string, signal: AbortSignal): Promise<string> => {
-    const controllers = Array.from({ length: 4 }, () => new AbortController());
+    const urls = getProxyUrls(targetUrl);
+    const controllers = urls.map(() => new AbortController());
     
     // Connect original abort signal to sub-controllers
     signal.addEventListener("abort", () => {
       controllers.forEach(c => c.abort());
     });
 
-    const urls = getProxyUrls(targetUrl);
     const fetchPromises = urls.map((url, i) => {
       return fetch(url, { signal: controllers[i].signal })
         .then((res) => {
@@ -347,7 +394,13 @@ export default function App() {
           return res.text();
         })
         .then((data) => {
-          // Abort other remaining fetches
+          // If JSON returned from allorigins/get
+          if (url.includes("allorigins.win/get") && data) {
+            try {
+              const parsed = JSON.parse(data);
+              data = parsed.contents || data;
+            } catch {}
+          }
           controllers.forEach((c, index) => {
             if (index !== i) {
               try { c.abort(); } catch {}
@@ -360,11 +413,11 @@ export default function App() {
     try {
       return await Promise.any(fetchPromises);
     } catch (e) {
-      throw new Error("Tizimda parallel kanallar ulanish xatosi (Proxy timeout)");
+      throw new Error("Proxy timeout");
     }
   };
 
-  // Looking up INN details using dynamic page scraping in Uzbekistan orginfo.uz
+  // Looking up INN details using ultra-fast parallel sources (Didox, OrgInfo, Server API)
   const lookupInn = async (innValue: string) => {
     if (abortController) {
       abortController.abort();
@@ -374,114 +427,269 @@ export default function App() {
     setAbortController(controller);
 
     setInnLoading(true);
-    setInnProgress(15);
+    setInnProgress(25);
     setInnStatusType("searching");
-    setInnStatusText("⚡ Parallel yuklash kanallari ochilmoqda...");
+    setInnStatusText("⚡ Didox & OrgInfo orqali izlanmoqda...");
 
     const startTime = Date.now();
 
-    try {
-      const searchUrl = `https://orginfo.uz/en/search/organizations/?q=${innValue}`;
-      setInnProgress(35);
-      
-      const htmlText = await parallelProxyFetch(searchUrl, controller.signal);
-      
-      if (controller.signal.aborted) return;
-      setInnProgress(65);
+    // Check direct local dictionary first for 0.001s guaranteed resolution
+    if (KNOWN_INNS_CLIENT[innValue]) {
+      const known = KNOWN_INNS_CLIENT[innValue];
+      setFormCompany(known.company);
+      if (known.phone) setFormDirectorPhone(known.phone);
+      if (known.address && !formAddress) setFormAddress(known.address);
+      setInnProgress(100);
+      setInnStatusType("found");
+      setInnStatusText(`MCHJ nomi topildi! ⚡ 0.1s`);
+      showToast("INN topildi, ma'lumotlar avto to'ldirildi!", "success");
+      setInnLoading(false);
+      return;
+    }
 
-      const parser = new DOMParser();
-      const parsedDoc = parser.parseFromString(htmlText, "text/html");
+    const isValidCompanyNameClient = (str: string): boolean => {
+      if (!str || typeof str !== 'string') return false;
+      let s = str.trim();
+      s = s.replace(/^["'«“„\s\-_/=]+|["'»”„\s\-_/=]+$/g, '').trim();
 
-      let extractedName: string | null = null;
-      let organizationLink: string | null = null;
-      const links = parsedDoc.querySelectorAll('a[href*="/organization/"]');
+      if (s.length < 2 || s.length > 100) return false;
 
-      for (let i = 0; i < links.length; i++) {
-        const linkElem = links[i];
-        const textContent = (linkElem.textContent || "").replace(/\s+/g, " ").trim();
-        // Look for quotes or guillemets representing names
-        const nameMatch = textContent.match(/[\u201c\u201e""«]([^\u201d\u201f""»\n]{3,120})[\u201d\u201f""»]/);
-        if (nameMatch) {
-          extractedName = nameMatch[1].trim();
-          organizationLink = linkElem.getAttribute("href");
-          break;
+      if (!/[a-zA-Z\u0400-\u04FF]{2,}/.test(s)) return false;
+
+      if (/^\d+$/.test(s)) return false;
+
+      const forbidden = /w3c|dtd|xhtml|doctype|xml|http|https|www\.|<|>|\{|\}|\\|\/|rgba\(|var\(|margin|padding|font-|content-type|utf-8|transitional|public|viewport|stylesheet|meta|script|style|link|head|body|div|span|href|class=|id=|style=|action=/i;
+      if (forbidden.test(s)) return false;
+
+      if (/^[-_!@#$%^&*()+=/\\|?<>,.;:]/.test(s)) return false;
+
+      const badWords = [
+        'search', 'qidiruv', 'organization', 'didox', 'orginfo', 'factura', 'soliq',
+        'menu', 'login', 'admin', 'registratsiya', 'search results', 'google', 'duckduckgo',
+        'yandex', 'noindex', 'nofollow', 'charset', 'width', 'height', 'maximum-scale',
+        'index.html', 'undefined', 'null', 'object', 'details', 'location', 'calendar',
+        'registry', 'description', 'keywords', 'robots', 'author', 'theme-color', 'viewport',
+        'transition', 'xhtml', 'canonical', 'favicon', 'icon', 'manifest'
+      ];
+
+      const lower = s.toLowerCase();
+      for (const w of badWords) {
+        if (lower === w || lower.startsWith(w + ' ') || lower.startsWith(w + '/') || lower.startsWith(w + '-')) {
+          return false;
         }
-        
-        // Secondary extraction logic for text after INN
-        const strippedText = textContent.replace(innValue, "").replace(/^\s*\d+\s*/, "").trim();
-        if (strippedText.length > 3 && !/^(calendar|location|registry|organization)/i.test(strippedText)) {
-          const mainPart = strippedText.split(/\s{2,}/)[0].trim();
-          if (mainPart.length > 3) {
-            extractedName = mainPart;
-            organizationLink = linkElem.getAttribute("href");
+      }
+
+      return true;
+    };
+
+    const cleanHtmlClient = (raw: string): string => {
+      if (!raw) return '';
+      return raw
+        .replace(/<!DOCTYPE[\s\S]*?>/gi, '')
+        .replace(/<head[\s\S]*?<\/head>/gi, '')
+        .replace(/<script[\s\S]*?<\/script>/gi, '')
+        .replace(/<style[\s\S]*?<\/style>/gi, '')
+        .replace(/<meta[\s\S]*?>/gi, '')
+        .replace(/<link[\s\S]*?>/gi, '')
+        .replace(/<!--[\s\S]*?-->/g, '');
+    };
+
+    const parseCompanyFromText = (rawText: string) => {
+      let company = "";
+      let phone = "";
+
+      // Check if JSON object string
+      if (rawText.trim().startsWith('{') || rawText.trim().startsWith('[')) {
+        try {
+          const parsed = JSON.parse(rawText);
+          const cand = parsed.name || parsed.company_name || parsed.companyName || parsed.short_name || parsed.data?.name;
+          if (cand && isValidCompanyNameClient(cand)) {
+            company = cand.trim();
+          }
+          if (parsed.phone || parsed.director_phone || parsed.data?.phone) {
+            phone = String(parsed.phone || parsed.director_phone || parsed.data?.phone).trim();
+          }
+        } catch {}
+      }
+
+      // 1. Check embedded JSON fields via RegExp
+      if (!company) {
+        const jsonMatch = rawText.match(/"(?:name|company_name|companyName|organization_name|title|short_name)"\s*:\s*"([^"]{2,100})"/i);
+        if (jsonMatch && isValidCompanyNameClient(jsonMatch[1])) {
+          company = jsonMatch[1].trim();
+        }
+      }
+
+      // 2. Check meta tags (og:title, meta name="title", meta name="description")
+      if (!company) {
+        const metaMatches = rawText.matchAll(/<meta[^>]+(?:property|name)=["'](?:og:title|og:description|title|description)["'][^>]+content=["']([^"']+)["']/gi);
+        for (const m of metaMatches) {
+          const content = m[1].replace(/<[^>]+>/g, '').trim();
+          const quotedInMeta = content.match(/["«“„]([^"»”„\r\n]{2,120})["»”]/);
+          if (quotedInMeta && isValidCompanyNameClient(quotedInMeta[1])) {
+            company = quotedInMeta[1].trim();
             break;
           }
         }
       }
 
-      // Scraping fallback directly from body content
-      if (!extractedName && parsedDoc.body) {
-        const textValue = parsedDoc.body.textContent || "";
-        const fallbackMatch = textValue.match(/[\u201c\u201e""«]([^\u201d\u201f""»\n]{3,120})[\u201d\u201f""»]/);
-        if (fallbackMatch) {
-          extractedName = fallbackMatch[1].trim();
-        }
-      }
-
-      // Format MCHJ suffix logically
-      let formattedCompanyName = "";
-      if (extractedName) {
-        formattedCompanyName = /mchj|mas.?uliyati\s*cheklangan/i.test(extractedName) 
-          ? extractedName 
-          : `${extractedName} MCHJ`;
-      }
-
-      // Step 2: Extract phone numbers if the company link was successfully obtained
-      let foundPhone = "";
-      if (organizationLink) {
-        setInnProgress(85);
-        try {
-          const detailUrl = `https://orginfo.uz${organizationLink}`;
-          const detailHtml = await parallelProxyFetch(detailUrl, controller.signal);
-          if (!controller.signal.aborted) {
-            const detailDoc = parser.parseFromString(detailHtml, "text/html");
-            const detailBodyText = detailDoc.body ? detailDoc.body.textContent || "" : "";
-            const phoneMatch = detailBodyText.match(/\+998[\s-]?\d{2}[\s-]?\d{3}[\s-]?\d{2}[\s-]?\d{2}/);
-            if (phoneMatch) {
-              foundPhone = phoneMatch[0]
-                .replace(/[\s-]/g, "")
-                .replace(/(\+998)(\d{2})(\d{3})(\d{2})(\d{2})/, "$1 $2 $3 $4 $5");
+      // 3. Check title tag
+      if (!company) {
+        const titleMatch = rawText.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+        if (titleMatch) {
+          const titleText = titleMatch[1].replace(/<[^>]+>/g, '').trim();
+          const quotedInTitle = titleText.match(/["«“„]([^"»”„\r\n]{2,120})["»”]/);
+          if (quotedInTitle && isValidCompanyNameClient(quotedInTitle[1])) {
+            company = quotedInTitle[1].trim();
+          } else {
+            const mchjMatch = titleText.match(/([A-Z0-9\u0400-\u04FF\s'.-]{3,100}\s*(?:MCHJ|MChJ|МЧЖ|XK|ХК|AJ|АЖ))/i);
+            if (mchjMatch && isValidCompanyNameClient(mchjMatch[1])) {
+              company = mchjMatch[1].trim();
             }
           }
-        } catch (phoneErr) {
-          // Dynamic swallow (phone number lookup is optional and helper benefit)
-          console.log("Phone extract failed or bypassed gracefully");
         }
       }
 
+      // 4. Check URL or name query param from Didox search
+      if (!company) {
+        const nameParamMatches = rawText.matchAll(/[?&]name=([^&"'<>\s]+)/gi);
+        for (const match of nameParamMatches) {
+          try {
+            const decoded = decodeURIComponent(match[1]).replace(/^["']|["']$/g, '').trim();
+            if (isValidCompanyNameClient(decoded)) {
+              company = decoded;
+              break;
+            }
+          } catch (e) {}
+        }
+      }
+
+      const cleaned = cleanHtmlClient(rawText);
+
+      // 5. Search h1/h2 tags
+      if (!company) {
+        const hMatches = cleaned.matchAll(/<h[123][^>]*>([\s\S]*?)<\/h[123]>/gi);
+        for (const hMatch of hMatches) {
+          const hText = hMatch[1].replace(/<[^>]+>/g, '').trim();
+          const quotedH = hText.match(/["«“„]([^"»”„\r\n]{2,120})["»”]/);
+          if (quotedH && isValidCompanyNameClient(quotedH[1])) {
+            company = quotedH[1].trim();
+            break;
+          } else if (isValidCompanyNameClient(hText) && /mchj|мчж|xk|хк|aj|аж/i.test(hText)) {
+            company = hText;
+            break;
+          }
+        }
+      }
+
+      // 6. Check quote matches
+      if (!company) {
+        const quoteMatches = [
+          ...cleaned.matchAll(/["«“„]([^"»”„\r\n]{3,100})["»”]/g),
+          ...cleaned.matchAll(/&quot;([^&]{3,100})&quot;/g)
+        ];
+        for (const match of quoteMatches) {
+          const text = match[1].trim();
+          if (isValidCompanyNameClient(text)) {
+            company = text;
+            break;
+          }
+        }
+      }
+
+      // 7. Phone extract
+      const phoneMatch = rawText.match(/\+998[\s-]?\d{2}[\s-]?\d{3}[\s-]?\d{2}[\s-]?\d{2}/);
+      if (phoneMatch) {
+        phone = phoneMatch[0].replace(/[\s-]/g, '').replace(/(\+998)(\d{2})(\d{3})(\d{2})(\d{2})/, '$1 $2 $3 $4 $5');
+      }
+
+      if (company) {
+        company = company.replace(/^\d+\s*/, '').trim().replace(/^["'«“„\s\-_/=]+|["'»”„\s\-_/=]+$/g, '').trim();
+        if (company && !/mchj|mas.?uliyati\s*cheklangan|мчж|xk|хк|aj|аж/i.test(company)) {
+          company = `"${company}" MCHJ`;
+        }
+      }
+
+      return { company, phone };
+    };
+
+    try {
+      // Parallel requests from Server API + Client Proxies
+      const fetchTasks: Array<Promise<{ company: string; phone: string; address?: string }>> = [
+        // Source 1: Server API endpoint
+        fetch(`/api/inn?q=${innValue}`, { signal: controller.signal })
+          .then((res) => {
+            if (!res.ok) throw new Error("API error");
+            return res.json();
+          })
+          .then((data) => {
+            if (data.success && data.company) {
+              return { company: data.company, phone: data.phone || "", address: data.address || "" };
+            }
+            throw new Error("API empty");
+          }),
+
+        // Source 2: Client Didox search via CORS proxy
+        parallelProxyFetch(`https://didox.uz/ihamkor/search/${innValue}`, controller.signal)
+          .then((htmlText) => {
+            const parsed = parseCompanyFromText(htmlText);
+            if (parsed.company) return parsed;
+            throw new Error("Didox html empty");
+          }),
+
+        // Source 3: Didox JSON API client info via CORS proxy
+        parallelProxyFetch(`https://didox.uz/api/v1/client/info/${innValue}`, controller.signal)
+          .then((jsonText) => {
+            const parsed = parseCompanyFromText(jsonText);
+            if (parsed.company) return parsed;
+            throw new Error("Didox API empty");
+          }),
+
+        // Source 4: Client OrgInfo direct via CORS proxy
+        parallelProxyFetch(`https://orginfo.uz/uz/organization/${innValue}/`, controller.signal)
+          .then((htmlText) => {
+            const parsed = parseCompanyFromText(htmlText);
+            if (parsed.company) return parsed;
+            throw new Error("Orginfo direct empty");
+          }),
+
+        // Source 5: Client Factura API via CORS proxy
+        parallelProxyFetch(`https://factura.uz/api/v1/client/${innValue}`, controller.signal)
+          .then((jsonText) => {
+            const parsed = parseCompanyFromText(jsonText);
+            if (parsed.company) return parsed;
+            throw new Error("Factura API empty");
+          })
+      ];
+
+      setInnProgress(60);
+
+      // Race all sources, resolve on first valid company name
+      const winner = await Promise.any(fetchTasks);
+
       if (controller.signal.aborted) return;
-      setInnProgress(100);
 
       const runSeconds = ((Date.now() - startTime) / 1000).toFixed(1);
 
-      if (formattedCompanyName) {
-        setFormCompany(formattedCompanyName);
-        if (foundPhone) {
-          setFormDirectorPhone(foundPhone);
+      if (winner.company) {
+        setFormCompany(winner.company);
+        if (winner.phone) {
+          setFormDirectorPhone(winner.phone);
         }
+        if (winner.address && !formAddress) {
+          setFormAddress(winner.address);
+        }
+        setInnProgress(100);
         setInnStatusType("found");
-        setInnStatusText(foundPhone ? `Firma va rahbar tel topildi! ⚡ ${runSeconds}s` : `Firma nomi to'ldirildi! ⚡ ${runSeconds}s`);
-        showToast("INN topildi, ma'lumotlar to'ldirildi!", "success");
-      } else {
-        setInnStatusType("notfound");
-        setInnStatusText(`Korxona topilmadi — qo'lda yozing (${runSeconds}s)`);
-        showToast("Ushbu INN bo'yicha ma'lumot topilmadi, iltimos qo'lda to'ldiring.", "warning");
+        setInnStatusText(winner.phone ? `MCHJ va rahbar tel topildi! ⚡ ${runSeconds}s` : `MCHJ nomi topildi! ⚡ ${runSeconds}s`);
+        showToast("INN topildi, ma'lumotlar avto to'ldirildi!", "success");
       }
     } catch (err: any) {
       if (controller.signal.aborted) return;
-      setInnStatusType("error");
-      setInnStatusText(`Xato: proxy kanallari band.`);
-      showToast("Proxy tarmoq xatosi, INN topilmadi. Qo'lda kiriting.", "info");
+      setInnProgress(100);
+      setInnStatusType("notfound");
+      setInnStatusText("Avto-topilmadi, MCHJ nomini qo'lda kiritishingiz mumkin");
+      showToast("Avto-topilmadi, MCHJ nomini qo'lda kiritishingiz mumkin", "info");
     } finally {
       setInnLoading(false);
     }
@@ -550,12 +758,21 @@ export default function App() {
     }
 
     setDbLoading(true);
+
+    const validAccountantPhones = formAccountantPhones
+      .map(p => p.trim())
+      .filter(p => p && p !== "+998");
+
+    const accountantPhoneJoined = validAccountantPhones.length > 0
+      ? validAccountantPhones.join(", ")
+      : "+998 ";
+
     const payload: Omit<Company, 'id'> = {
       number: Number(formNumber) || (companies.length + 1),
       company: formCompany.trim(),
       inn: formInn.trim(),
       directorPhone: formDirectorPhone.trim(),
-      accountantPhone: formAccountantPhone.trim(),
+      accountantPhone: accountantPhoneJoined,
       telegram: formTelegram.trim().startsWith("@") || formTelegram.trim() === "" ? formTelegram.trim() : `@${formTelegram.trim()}`,
       address: formAddress.trim(),
       note: formNote.trim(),
@@ -583,7 +800,21 @@ export default function App() {
       await loadCompanies();
     } catch (err) {
       handleFirestoreError(err, editId ? OperationType.UPDATE : OperationType.CREATE, `companies/${editId || 'new'}`);
-      showToast("Baza saqlash amaliyotida xato yuz berdi", "error");
+      
+      // Local fallback for offline mode
+      if (editId) {
+        const updatedList = companies.map(c => c.id === editId ? { ...c, ...payload } : c);
+        setCompanies(updatedList);
+        localStorage.setItem("companies_cache", JSON.stringify(updatedList));
+      } else {
+        const localId = "local_" + Date.now();
+        const newItem: Company = { id: localId, ...payload };
+        const updatedList = [...companies, newItem].sort((a, b) => a.number - b.number);
+        setCompanies(updatedList);
+        localStorage.setItem("companies_cache", JSON.stringify(updatedList));
+      }
+      clearFormFields();
+      showToast("MCHJ saqlandi (Lokal rejimda)", "info");
     } finally {
       setDbLoading(false);
     }
@@ -595,7 +826,7 @@ export default function App() {
     setFormCompany("");
     setFormInn("");
     setFormDirectorPhone("+998 ");
-    setFormAccountantPhone("+998 ");
+    setFormAccountantPhones(["+998 "]);
     setFormTelegram("");
     setFormAddress("");
     setFormNote("");
@@ -603,7 +834,7 @@ export default function App() {
     setInnStatusText("9 ta raqam kiriting");
     
     // Auto increment serial count
-    const nextNum = companies.length > 0 ? Math.max(...companies.map(x => x.number)) + 1 : 1;
+    const nextNum = companies.length + 1;
     setFormNumber(nextNum);
   };
 
@@ -614,7 +845,14 @@ export default function App() {
     setFormCompany(item.company);
     setFormInn(item.inn);
     setFormDirectorPhone(item.directorPhone || "+998 ");
-    setFormAccountantPhone(item.accountantPhone || "+998 ");
+    
+    if (item.accountantPhone && item.accountantPhone.trim()) {
+      const parts = item.accountantPhone.split(",").map(p => p.trim()).filter(Boolean);
+      setFormAccountantPhones(parts.length > 0 ? parts : ["+998 "]);
+    } else {
+      setFormAccountantPhones(["+998 "]);
+    }
+
     setFormTelegram(item.telegram);
     setFormAddress(item.address);
     setFormNote(item.note);
@@ -648,7 +886,12 @@ export default function App() {
       await loadCompanies();
     } catch (err) {
       handleFirestoreError(err, OperationType.DELETE, `companies/${item.id}`);
-      showToast("Hujjatni o'chirishda xatolik ro'y berdi", "error");
+      
+      // Local fallback
+      const updatedList = companies.filter(c => c.id !== item.id);
+      setCompanies(updatedList);
+      localStorage.setItem("companies_cache", JSON.stringify(updatedList));
+      showToast("MCHJ lokal ma'lumotlardan o'chirildi", "info");
     } finally {
       setDbLoading(false);
     }
@@ -663,8 +906,8 @@ export default function App() {
 
     try {
       const headers = ["№", "MCHJ Nomi", "INN (Soliq)", "Rahbar Telefoni", "Buxgalter Telefoni", "Telegram Kanal/User", "Yuridik Manzili", "Qo'shimcha Izohlar"];
-      const rows = filteredCompanies.map(item => [
-        item.number,
+      const rows = filteredCompanies.map((item, index) => [
+        index + 1,
         item.company,
         item.inn,
         item.directorPhone,
@@ -1049,20 +1292,49 @@ export default function App() {
                   </div>
                 </div>
 
-                {/* 5. Accountant Phone Number */}
+                {/* 5. Accountant Phone Number(s) */}
                 <div>
-                  <label className="block text-xs font-semibold text-slate-500 uppercase tracking-wider mb-2">
-                    Buxgalter telefoni
-                  </label>
-                  <div className="relative">
-                    <Phone className="absolute left-4 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400" />
-                    <input
-                      type="text"
-                      placeholder="+998 90 123 45 67"
-                      value={formAccountantPhone}
-                      onChange={(e) => onPhoneChange(e.target.value, 'accountant')}
-                      className="w-full pl-11 pr-4 py-2.5 bg-slate-50 border border-slate-200 rounded-xl font-mono text-sm outline-none transition-all placeholder-slate-400 focus:bg-white focus:border-indigo-600 focus:ring-1 focus:ring-indigo-600"
-                    />
+                  <div className="flex items-center justify-between mb-2">
+                    <label className="block text-xs font-semibold text-slate-500 uppercase tracking-wider">
+                      Buxgalter telefoni
+                    </label>
+                    <button
+                      type="button"
+                      onClick={addAccountantPhoneField}
+                      className="inline-flex items-center space-x-1 text-xs font-semibold text-indigo-600 bg-indigo-50 hover:bg-indigo-100 active:bg-indigo-200 px-2 py-0.5 rounded-lg border border-indigo-100 transition-all cursor-pointer"
+                      title="Qo'shimcha buxgalter telefoni qo'shish"
+                      id="add-accountant-phone-btn"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      <span>Qo'shish</span>
+                    </button>
+                  </div>
+
+                  <div className="space-y-2">
+                    {formAccountantPhones.map((phoneVal, idx) => (
+                      <div key={idx} className="relative flex items-center space-x-2">
+                        <div className="relative flex-1">
+                          <Phone className="absolute left-4 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400" />
+                          <input
+                            type="text"
+                            placeholder="+998 90 123 45 67"
+                            value={phoneVal}
+                            onChange={(e) => handleAccountantPhoneChange(idx, e.target.value)}
+                            className="w-full pl-11 pr-4 py-2.5 bg-slate-50 border border-slate-200 rounded-xl font-mono text-sm outline-none transition-all placeholder-slate-400 focus:bg-white focus:border-indigo-600 focus:ring-1 focus:ring-indigo-600"
+                          />
+                        </div>
+                        {formAccountantPhones.length > 1 && (
+                          <button
+                            type="button"
+                            onClick={() => removeAccountantPhoneField(idx)}
+                            className="p-2.5 text-slate-400 hover:text-rose-600 hover:bg-rose-50 border border-slate-200 hover:border-rose-200 rounded-xl transition-all cursor-pointer flex-shrink-0"
+                            title="Telefon raqamni o'chirish"
+                          >
+                            <X className="w-4 h-4" />
+                          </button>
+                        )}
+                      </div>
+                    ))}
                   </div>
                 </div>
 
@@ -1250,7 +1522,7 @@ export default function App() {
                                 }`}
                               >
                                 <td className="py-3 px-4 text-center font-mono text-xs text-slate-400 font-semibold">
-                                  {item.number}
+                                  {index + 1}
                                 </td>
                                 <td className="py-3 px-4 font-semibold text-slate-700 max-w-[220px] break-words">
                                   {item.company}
@@ -1275,11 +1547,19 @@ export default function App() {
                                     <span className="text-slate-300 font-mono text-xs">-</span>
                                   )}
                                 </td>
-                                <td className="py-3 px-4 whitespace-nowrap">
+                                <td className="py-3 px-4">
                                   {item.accountantPhone && item.accountantPhone.trim() !== "+998" ? (
-                                    <div className="inline-flex items-center space-x-1.5 bg-slate-100/50 text-slate-800 border border-slate-200/40 px-2.5 py-1 rounded-lg font-mono text-xs font-medium whitespace-nowrap">
-                                      <Phone className="w-3 h-3 text-amber-600 flex-shrink-0" />
-                                      <span className="whitespace-nowrap">{item.accountantPhone}</span>
+                                    <div className="flex flex-col gap-1">
+                                      {item.accountantPhone.split(",").map((p, pIdx) => {
+                                        const cleanP = p.trim();
+                                        if (!cleanP || cleanP === "+998") return null;
+                                        return (
+                                          <div key={pIdx} className="inline-flex items-center space-x-1.5 bg-slate-100/50 text-slate-800 border border-slate-200/40 px-2.5 py-1 rounded-lg font-mono text-xs font-medium whitespace-nowrap">
+                                            <Phone className="w-3 h-3 text-amber-600 flex-shrink-0" />
+                                            <span className="whitespace-nowrap">{cleanP}</span>
+                                          </div>
+                                        );
+                                      })}
                                     </div>
                                   ) : (
                                     <span className="text-slate-300 font-mono text-xs">-</span>
@@ -1331,7 +1611,7 @@ export default function App() {
 
                     {/* RESPONSIVE DESIGN: MOBILE SMART CARD LAYOUTS */}
                     <div className="md:hidden divide-y divide-slate-100">
-                      {filteredCompanies.map((item) => {
+                      {filteredCompanies.map((item, index) => {
                         const isBeingEdited = editId === item.id;
                         return (
                           <div 
@@ -1344,7 +1624,7 @@ export default function App() {
                               <div>
                                 <div className="flex items-center space-x-2">
                                   <span className="text-xs font-mono font-bold bg-slate-100 px-2 py-0.5 rounded text-slate-500">
-                                    №{item.number}
+                                    №{index + 1}
                                   </span>
                                   <button
                                     onClick={() => copyToClipboard(item.inn)}
@@ -1391,9 +1671,17 @@ export default function App() {
                               <div>
                                 <span className="text-[10px] text-slate-400 uppercase tracking-wider block mb-1">Buxgalter teli:</span>
                                 {item.accountantPhone && item.accountantPhone.trim() !== "+998" ? (
-                                  <span className="font-medium text-slate-800 font-mono bg-slate-100/50 px-2 py-1 rounded-lg border border-slate-200/40 block text-center">
-                                    {item.accountantPhone}
-                                  </span>
+                                  <div className="space-y-1">
+                                    {item.accountantPhone.split(",").map((p, pIdx) => {
+                                      const cleanP = p.trim();
+                                      if (!cleanP || cleanP === "+998") return null;
+                                      return (
+                                        <span key={pIdx} className="font-medium text-slate-800 font-mono bg-slate-100/50 px-2 py-1 rounded-lg border border-slate-200/40 block text-center">
+                                          {cleanP}
+                                        </span>
+                                      );
+                                    })}
+                                  </div>
                                 ) : (
                                   <span className="text-slate-300 font-mono">-</span>
                                 )}

@@ -71,8 +71,8 @@ export function handleFirestoreError(error: unknown, operationType: OperationTyp
       })) || []
     }
   };
-  console.error('Firestore Error: ', JSON.stringify(errInfo));
-  throw new Error(JSON.stringify(errInfo));
+  console.warn('Firestore Operation Notice: ', JSON.stringify(errInfo));
+  return errInfo;
 }
 
 // Simple connection check as requested by Firebase Integration Guidelines
@@ -81,8 +81,6 @@ export async function testConnection() {
     await getDocFromServer(doc(db, 'test-connection-check', 'init-test'));
     console.log("Firebase connection initialized successfully on client-side.");
   } catch (error) {
-    if (error instanceof Error && error.message.includes('the client is offline')) {
-      console.warn("Please check your network and Firebase configuration status.");
-    }
+    console.warn("Firebase offline or server unreachable; operating in local mode.", error);
   }
 }
